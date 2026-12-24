@@ -3,10 +3,14 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../app/theme/design_tokens.dart';
+import '../../core/models/ml_predictions.dart';
 import '../../core/providers/auth_provider.dart';
 import '../../core/providers/currency_provider.dart';
 import '../../core/providers/data_providers.dart';
 import '../../core/providers/dashboard_tab_provider.dart';
+import '../../core/providers/ml_provider.dart';
+import '../../services/neural_network_service.dart';
+import '../../shared/widgets/glass_card.dart';
 import 'widgets/add_transaction_sheet.dart';
 
 /// Dashboard home screen with dynamic balance display, quick actions, and recent activity.
@@ -43,6 +47,94 @@ class DashboardScreen extends ConsumerWidget {
     );
   }
 
+  void _showAnomalyReviewDialog(
+    BuildContext context,
+    TransactionAnomalyItem item,
+    String currencySymbol,
+  ) {
+    final tx = item.transaction;
+    final pred = item.prediction;
+    final amount = ((tx['amount'] as num?) ?? 0).toStringAsFixed(0);
+    final catName =
+        (tx['categories']?['name'] ?? tx['category_name'] ?? 'Expense')
+            .toString();
+    final note = (tx['note'] as String?)?.trim();
+    final score = pred.anomalyScore;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.insights_rounded, color: Colors.amber),
+            SizedBox(width: 8),
+            Expanded(child: Text('Unusual Spending Detected')),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Our ML model flagged this transaction as unusual compared to typical patterns (this does not necessarily mean fraud).',
+              style: Theme.of(ctx).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            Text('Category: $catName',
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            Text('Amount: $currencySymbol$amount'),
+            if (note != null && note.isNotEmpty) Text('Note: $note'),
+            if (score != null)
+              Text('Anomaly Score: ${score.toStringAsFixed(3)}'),
+            if (pred.reason != null && pred.reason!.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('Model Note: ${pred.reason}'),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              NeuralNetworkService.submitFeedback(
+                feedbackType: 'anomaly_review',
+                predictedLabel: 'unusual',
+                correctedLabel: 'expected_spend',
+                predictionLogId: item.predictionLogId,
+                transactionId: tx['id']?.toString(),
+                amount: (tx['amount'] as num?)?.toDouble(),
+                location: note ?? catName,
+              );
+              Navigator.pop(ctx);
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Marked as expected spend. Thanks!')),
+              );
+            },
+            child: const Text('Expected Spend'),
+          ),
+          TextButton(
+            onPressed: () {
+              NeuralNetworkService.submitFeedback(
+                feedbackType: 'anomaly_review',
+                predictedLabel: 'unusual',
+                correctedLabel: 'confirmed_unusual',
+                predictionLogId: item.predictionLogId,
+                transactionId: tx['id']?.toString(),
+                amount: (tx['amount'] as num?)?.toDouble(),
+                location: note ?? catName,
+              );
+              Navigator.pop(ctx);
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Feedback recorded for AI model.')),
+              );
+            },
+            child: const Text('Confirm Unusual'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
@@ -53,6 +145,8 @@ class DashboardScreen extends ConsumerWidget {
     final totalsAsync = ref.watch(monthlyTotalsProvider);
     final transactionsAsync = ref.watch(transactionsProvider);
     final budgetsAsync = ref.watch(budgetsProvider);
+    final insightsAsync = ref.watch(aiFinancialInsightsProvider);
+    final anomaliesAsync = ref.watch(recentAnomaliesProvider);
     final currencySymbol = ref.watch(currencySymbolProvider);
 
     // Get display name
@@ -75,6 +169,9 @@ class DashboardScreen extends ConsumerWidget {
             ref.invalidate(monthlyTotalsProvider);
             ref.invalidate(transactionsProvider);
             ref.invalidate(budgetsProvider);
+            ref.invalidate(expenseForecastProvider);
+            ref.invalidate(recentAnomaliesProvider);
+            ref.invalidate(aiFinancialInsightsProvider);
           },
           color: theme.colorScheme.primary,
           child: SingleChildScrollView(
@@ -300,6 +397,19 @@ class DashboardScreen extends ConsumerWidget {
 
                 const SizedBox(height: AppSpacing.xl),
 
+                // ── AI Financial Insights & Anomaly Alerts ──
+                if (!isGuest) ...[
+                  _AiInsightsSection(
+                    insightsAsync: insightsAsync,
+                    onRetry: () {
+                      ref.invalidate(expenseForecastProvider);
+                      ref.invalidate(recentAnomaliesProvider);
+                      ref.invalidate(aiFinancialInsightsProvider);
+                    },
+                  ).animate().fadeIn(delay: 550.ms, duration: 400.ms),
+                  const SizedBox(height: AppSpacing.xl),
+                ],
+
                 // ── Recent Activity ──
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -369,65 +479,112 @@ class DashboardScreen extends ConsumerWidget {
                         // Resolve category details
                         final catName = t['categories']?['name'] ?? t['category_name'] ?? 'Other';
                         final catIcon = t['categories']?['icon'] ?? 'more_horiz';
+                        final txId = t['id']?.toString();
+                        final anomalyMatch = anomaliesAsync.valueOrNull
+                            ?.cast<TransactionAnomalyItem?>()
+                            .firstWhere(
+                              (a) => a?.transaction['id']?.toString() == txId,
+                              orElse: () => null,
+                            );
 
-                        return Container(
-                          margin: const EdgeInsets.only(bottom: AppSpacing.sm),
-                          padding: const EdgeInsets.all(AppSpacing.lg),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.surface,
-                            borderRadius: AppRadius.xlAll,
-                            border: Border.all(
-                              color: theme.colorScheme.outlineVariant.withAlpha(77),
+                        return InkWell(
+                          onTap: anomalyMatch != null
+                              ? () => _showAnomalyReviewDialog(
+                                    context,
+                                    anomalyMatch,
+                                    currencySymbol,
+                                  )
+                              : null,
+                          borderRadius: AppRadius.xlAll,
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: AppSpacing.sm),
+                            padding: const EdgeInsets.all(AppSpacing.lg),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.surface,
+                              borderRadius: AppRadius.xlAll,
+                              border: Border.all(
+                                color: anomalyMatch != null
+                                    ? Colors.amber.withAlpha(140)
+                                    : theme.colorScheme.outlineVariant.withAlpha(77),
+                              ),
                             ),
-                          ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 44,
-                                height: 44,
-                                decoration: BoxDecoration(
-                                  color: (isExpense
-                                          ? theme.colorScheme.errorContainer
-                                          : AppColors.accentGreen)
-                                      .withAlpha(51),
-                                  borderRadius: AppRadius.lgAll,
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 44,
+                                  height: 44,
+                                  decoration: BoxDecoration(
+                                    color: (isExpense
+                                            ? theme.colorScheme.errorContainer
+                                            : AppColors.accentGreen)
+                                        .withAlpha(51),
+                                    borderRadius: AppRadius.lgAll,
+                                  ),
+                                  child: Icon(
+                                    _getIconData(catIcon),
+                                    color: isExpense
+                                        ? theme.colorScheme.error
+                                        : AppColors.accentGreen,
+                                    size: 22,
+                                  ),
                                 ),
-                                child: Icon(
-                                  _getIconData(catIcon),
-                                  color: isExpense
-                                      ? theme.colorScheme.error
-                                      : AppColors.accentGreen,
-                                  size: 22,
-                                ),
-                              ),
-                              const SizedBox(width: AppSpacing.md),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      catName,
-                                      style: theme.textTheme.titleSmall,
-                                    ),
-                                    Text(
-                                      dateStr,
-                                      style: theme.textTheme.bodySmall?.copyWith(
-                                        color: theme.colorScheme.onSurface.withAlpha(128),
+                                const SizedBox(width: AppSpacing.md),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              catName,
+                                              style: theme.textTheme.titleSmall,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          if (anomalyMatch != null) ...[
+                                            const SizedBox(width: AppSpacing.xs),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 6,
+                                                vertical: 2,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: Colors.amber.withAlpha(38),
+                                                borderRadius: AppRadius.smAll,
+                                              ),
+                                              child: Text(
+                                                'Unusual',
+                                                style: theme.textTheme.labelSmall?.copyWith(
+                                                  color: Colors.amber.shade300,
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ],
                                       ),
-                                    ),
-                                  ],
+                                      Text(
+                                        dateStr,
+                                        style: theme.textTheme.bodySmall?.copyWith(
+                                          color: theme.colorScheme.onSurface.withAlpha(128),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                              Text(
-                                '${isExpense ? "-" : "+"}$currencySymbol${amount.toStringAsFixed(0)}',
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  color: isExpense
-                                      ? theme.colorScheme.error
-                                      : AppColors.accentGreen,
-                                  fontWeight: FontWeight.w600,
+                                Text(
+                                  '${isExpense ? "-" : "+"}$currencySymbol${amount.toStringAsFixed(0)}',
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    color: isExpense
+                                        ? theme.colorScheme.error
+                                        : AppColors.accentGreen,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ).animate().fadeIn(
                               delay: Duration(milliseconds: 600 + entry.key * 80),
@@ -635,22 +792,171 @@ class _BudgetProgressCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: AppSpacing.md),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    '$currencySymbol${spent.toStringAsFixed(0)} spent',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface.withAlpha(153),
+                    ),
+                  ),
+                  Text(
+                    '$currencySymbol${budget.toStringAsFixed(0)} budget',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface.withAlpha(153),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+  }
+}
+
+class _AiInsightsSection extends StatelessWidget {
+  final AsyncValue<List<AiFinancialInsight>> insightsAsync;
+  final VoidCallback onRetry;
+
+  const _AiInsightsSection({
+    required this.insightsAsync,
+    required this.onRetry,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return GlassCard(
+      borderRadius: AppRadius.xl,
+      padding: const EdgeInsets.all(AppSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
+              Icon(
+                Icons.auto_awesome_rounded,
+                size: 18,
+                color: Colors.deepPurpleAccent.shade100,
+              ),
+              const SizedBox(width: AppSpacing.xs),
               Text(
-                '$currencySymbol${spent.toStringAsFixed(0)} spent',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurface.withAlpha(153),
+                'AI Financial Insights',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-              Text(
-                '$currencySymbol${budget.toStringAsFixed(0)} budget',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurface.withAlpha(153),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.deepPurple.withAlpha(45),
+                  borderRadius: AppRadius.smAll,
+                ),
+                child: Text(
+                  'ML Analyzed',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: Colors.deepPurpleAccent.shade100,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: AppSpacing.md),
+          insightsAsync.when(
+            data: (insights) {
+              if (insights.isEmpty) {
+                return Text(
+                  'Record more expenses to unlock personalized ML spending forecasts and anomaly checks.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withAlpha(153),
+                  ),
+                );
+              }
+              return Column(
+                children: insights.take(3).map((insight) {
+                  final color = insight.severity == InsightSeverity.warning
+                      ? Colors.amber.shade300
+                      : insight.severity == InsightSeverity.positive
+                          ? AppColors.accentGreen
+                          : Colors.deepPurpleAccent.shade100;
+                  final icon = insight.severity == InsightSeverity.warning
+                      ? Icons.warning_amber_rounded
+                      : insight.severity == InsightSeverity.positive
+                          ? Icons.check_circle_outline_rounded
+                          : Icons.insights_rounded;
+
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(icon, size: 18, color: color),
+                        const SizedBox(width: AppSpacing.sm),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                insight.title,
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Text(
+                                insight.message,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color:
+                                      theme.colorScheme.onSurface.withAlpha(179),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }).toList(),
+              );
+            },
+            loading: () => Row(
+              children: [
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Text(
+                    'Analyzing spending with Neural Network...',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface.withAlpha(153),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            error: (err, _) => Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    err.toString(),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface.withAlpha(153),
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: onRetry,
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
           ),
         ],
       ),

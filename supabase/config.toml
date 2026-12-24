@@ -45,4 +45,12 @@ verify_jwt = true
 [functions.kb-ingest]
 verify_jwt = false
 
+# The ml-proxy function forwards authenticated requests to the Render Neural Network API.
+[functions.ml-proxy]
+verify_jwt = true
+
+# The ai-orchestrator function coordinates Neural Network predictions, deterministic validation, and LLM evaluation.
+[functions.ai-orchestrator]
+verify_jwt = true
+
 

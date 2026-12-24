@@ -1,11 +1,15 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../app/theme/design_tokens.dart';
 import '../../../app/constants/app_constants.dart';
+import '../../../core/models/ml_predictions.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/currency_provider.dart';
 import '../../../core/providers/data_providers.dart';
+import '../../../core/providers/ml_provider.dart';
 import '../../../core/services/transaction_service.dart';
+import '../../../services/neural_network_service.dart';
 
 /// Modal bottom sheet to add a new transaction (Income or Expense).
 class AddTransactionSheet extends ConsumerStatefulWidget {
@@ -30,6 +34,16 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
   DateTime _selectedDate = DateTime.now();
   bool _isSaving = false;
 
+  // ML Expense Categorization state
+  bool _userManuallySelectedCategory = false;
+  bool _isPredictingCategory = false;
+  CategoryPrediction? _aiCategoryPrediction;
+  String? _aiPredictionLogId;
+  String? _aiValidationStatus;
+  String? _aiExplanation;
+  String? _aiPredictionHint;
+  Timer? _predictDebounce;
+
   @override
   void initState() {
     super.initState();
@@ -38,9 +52,121 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
 
   @override
   void dispose() {
+    _predictDebounce?.cancel();
     _amountController.dispose();
     _noteController.dispose();
     super.dispose();
+  }
+
+  void _scheduleCategoryPrediction() {
+    _predictDebounce?.cancel();
+    if (_type != 'expense') return;
+    final amount = double.tryParse(_amountController.text.trim());
+    final note = _noteController.text.trim();
+    if (amount == null || amount <= 0 || note.length < 2) return;
+
+    _predictDebounce = Timer(const Duration(milliseconds: 650), () {
+      _runCategoryPrediction(silent: true);
+    });
+  }
+
+  Future<void> _runCategoryPrediction({bool silent = false}) async {
+    final isGuest = ref.read(isGuestProvider);
+    if (isGuest) {
+      if (!silent && mounted) {
+        setState(() {
+          _aiPredictionHint = 'Sign in to use AI category prediction.';
+        });
+      }
+      return;
+    }
+
+    final amount = double.tryParse(_amountController.text.trim());
+    final note = _noteController.text.trim();
+    if (amount == null || amount <= 0 || note.isEmpty) {
+      if (!silent && mounted) {
+        setState(() {
+          _aiPredictionHint = 'Enter amount and a note (e.g. Swiggy) first.';
+        });
+      }
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isPredictingCategory = true;
+      _aiPredictionHint = null;
+    });
+
+    try {
+      late final CategoryPrediction prediction;
+      String? logId;
+      String? validationStatus;
+      String? explanation;
+
+      try {
+        final hybrid = await NeuralNetworkService.predictHybrid(
+          endpoint: '/predict/category',
+          payload: {
+            'amount': amount,
+            'transaction_type': _type,
+            'location': note,
+          },
+        );
+        prediction = CategoryPrediction.fromJson(hybrid.rawPrediction);
+        logId = hybrid.predictionLogId;
+        validationStatus = hybrid.validation.status;
+        explanation =
+            hybrid.aiExplanation.isNotEmpty ? hybrid.aiExplanation : null;
+      } catch (_) {
+        prediction = await NeuralNetworkService.predictCategory(
+          amount: amount,
+          transactionType: _type,
+          location: note,
+        );
+      }
+
+      if (!mounted) return;
+      final categories = ref.read(categoriesProvider).valueOrNull ?? [];
+      Map<String, dynamic>? matchedCat;
+      final predictedLower = prediction.predictedCategory.toLowerCase();
+
+      for (final cat in categories) {
+        final nameLower = (cat['name'] as String? ?? '').toLowerCase();
+        if (nameLower == predictedLower ||
+            nameLower.contains(predictedLower) ||
+            predictedLower.contains(nameLower)) {
+          matchedCat = cat;
+          break;
+        }
+      }
+
+      setState(() {
+        _aiCategoryPrediction = prediction;
+        _aiPredictionLogId = logId;
+        _aiValidationStatus = validationStatus;
+        _aiExplanation = explanation;
+        _isPredictingCategory = false;
+        // Never overwrite a category the user manually selected
+        if (!_userManuallySelectedCategory && matchedCat != null) {
+          _selectedCategoryId = matchedCat['id'] as String?;
+          _selectedCategoryName = matchedCat['name'] as String?;
+        }
+      });
+    } on NeuralNetworkException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isPredictingCategory = false;
+        _aiPredictionHint = silent ? null : e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isPredictingCategory = false;
+        _aiPredictionHint =
+            silent ? null : 'AI category unavailable; select manually.';
+      });
+    }
   }
 
   Future<void> _selectDate(BuildContext context) async {
@@ -90,7 +216,7 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
 
     try {
       final isGuest = ref.read(isGuestProvider);
-      await TransactionService.create(
+      final savedTx = await TransactionService.create(
         categoryId: _selectedCategoryId!,
         type: _type,
         amount: amount,
@@ -100,9 +226,29 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
         isGuest: isGuest,
       );
 
+      // Record continuous-learning feedback if AI predicted a category
+      if (!isGuest && _aiCategoryPrediction != null && _selectedCategoryName != null) {
+        final predicted = _aiCategoryPrediction!.predictedCategory;
+        final isCorrection =
+            predicted.toLowerCase() != _selectedCategoryName!.toLowerCase();
+        NeuralNetworkService.submitFeedback(
+          feedbackType:
+              isCorrection ? 'category_correction' : 'category_confirmation',
+          predictedLabel: predicted,
+          correctedLabel: _selectedCategoryName!,
+          predictionLogId: _aiPredictionLogId,
+          transactionId: savedTx['id']?.toString(),
+          amount: amount,
+          location: _noteController.text.trim(),
+        );
+      }
+
       // Invalidate the data providers to force reload
       ref.invalidate(transactionsProvider);
       ref.invalidate(monthlyTotalsProvider);
+      ref.invalidate(expenseForecastProvider);
+      ref.invalidate(recentAnomaliesProvider);
+      ref.invalidate(aiFinancialInsightsProvider);
 
       if (mounted) {
         Navigator.pop(context);
@@ -254,6 +400,7 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
                     Expanded(
                       child: TextFormField(
                         controller: _amountController,
+                        onChanged: (_) => _scheduleCategoryPrediction(),
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
                         style: theme.textTheme.displaySmall?.copyWith(
                           fontWeight: FontWeight.w700,
@@ -282,13 +429,104 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
               ),
               const SizedBox(height: AppSpacing.xl),
 
-              // Category Selector Header
-              Text(
-                'Category',
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
+              // Category Selector Header + AI Predict button
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Category',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (_type == 'expense')
+                    TextButton.icon(
+                      onPressed: _isPredictingCategory
+                          ? null
+                          : () => _runCategoryPrediction(silent: false),
+                      icon: _isPredictingCategory
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.auto_awesome_rounded, size: 16),
+                      label: Text(
+                        _isPredictingCategory ? 'Predicting...' : 'AI Predict',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.deepPurpleAccent.shade100,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: AppSpacing.sm,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                ],
               ),
+              if (_aiCategoryPrediction != null) ...[
+                const SizedBox(height: AppSpacing.xs),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.md,
+                    vertical: AppSpacing.xs,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.deepPurple.withAlpha(38),
+                    borderRadius: AppRadius.mdAll,
+                    border: Border.all(
+                      color: Colors.deepPurpleAccent.withAlpha(90),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 14,
+                        color: Colors.deepPurpleAccent.shade100,
+                      ),
+                      const SizedBox(width: AppSpacing.xs),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _aiCategoryPrediction!.confidence != null
+                                  ? 'AI Prediction: ${_aiCategoryPrediction!.predictedCategory} (${(_aiCategoryPrediction!.confidence! * 100).clamp(0, 100).toStringAsFixed(0)}%)'
+                                  : 'AI Prediction: ${_aiCategoryPrediction!.predictedCategory}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: Colors.deepPurpleAccent.shade100,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (_aiExplanation != null)
+                              Text(
+                                _aiValidationStatus != null
+                                    ? '[${_aiValidationStatus!.toUpperCase()}] $_aiExplanation'
+                                    : _aiExplanation!,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontSize: 11,
+                                  color: theme.colorScheme.onSurface.withAlpha(179),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ] else if (_aiPredictionHint != null) ...[
+                const SizedBox(height: AppSpacing.xs),
+                Text(
+                  _aiPredictionHint!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withAlpha(153),
+                  ),
+                ),
+              ],
               const SizedBox(height: AppSpacing.sm),
 
               // Category Chips List
@@ -331,6 +569,7 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
                             ),
                             onSelected: (selected) {
                               setState(() {
+                                _userManuallySelectedCategory = true;
                                 _selectedCategoryId = selected ? id : null;
                                 _selectedCategoryName = selected ? name : null;
                               });
@@ -396,6 +635,7 @@ class _AddTransactionSheetState extends ConsumerState<AddTransactionSheet> {
               // Note Text Field
               TextFormField(
                 controller: _noteController,
+                onChanged: (_) => _scheduleCategoryPrediction(),
                 maxLength: AppConstants.maxNoteLength,
                 decoration: const InputDecoration(
                   labelText: 'Note (Optional)',

@@ -11,6 +11,7 @@ import '../../core/services/auth_service.dart';
 import '../../core/services/notification_service.dart';
 import '../../core/services/session_service.dart';
 import '../../core/services/transaction_service.dart';
+import '../../services/neural_network_service.dart';
 import '../legal/privacy_policy_screen.dart';
 import '../legal/terms_conditions_screen.dart';
 import 'account_screen.dart';
@@ -273,6 +274,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 trailing: const SizedBox.shrink(),
                 onTap: () {},
               ),
+              if (!isGuest)
+                _SettingsTile(
+                  icon: Icons.analytics_outlined,
+                  title: 'Developer: ML Model Monitoring',
+                  subtitle: 'Prediction validation, feedback & version metrics',
+                  onTap: () => _showMlMonitoringDialog(context),
+                ),
             ],
           ),
 
@@ -288,6 +296,64 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           const SizedBox(height: AppSpacing.lg),
+        ],
+      ),
+    );
+  }
+
+  void _showMlMonitoringDialog(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.analytics_outlined),
+            SizedBox(width: 8),
+            Expanded(child: Text('ML Model Monitoring')),
+          ],
+        ),
+        content: FutureBuilder(
+          future: NeuralNetworkService.getMonitoringMetrics(),
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const SizedBox(
+                height: 80,
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
+            if (snapshot.hasError) {
+              return Text('Unable to load metrics: ${snapshot.error}');
+            }
+            final m = snapshot.data!;
+            return SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Total Logged Predictions: ${m.totalPredictions}'),
+                  Text('Consistent: ${m.consistentPredictions} | Inconsistent: ${m.inconsistentPredictions}'),
+                  Text('Feedback Events: ${m.totalFeedbackEvents}'),
+                  if (m.categoryCorrectionRatePct != null)
+                    Text('Category Correction Rate: ${m.categoryCorrectionRatePct}%'),
+                  const SizedBox(height: 10),
+                  const Text('Active Model Versions:',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  ...m.modelVersions.take(5).map(
+                        (v) => Text(
+                          '• ${v['model_name']}: ${v['version']} (${v['status']})',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                ],
+              ),
+            );
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
         ],
       ),
     );

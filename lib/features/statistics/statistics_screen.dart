@@ -6,6 +6,8 @@ import 'package:intl/intl.dart';
 import '../../app/theme/design_tokens.dart';
 import '../../core/providers/currency_provider.dart';
 import '../../core/providers/data_providers.dart';
+import '../../core/providers/ml_provider.dart';
+import '../../shared/widgets/glass_card.dart';
 
 /// Dynamic, real-time statistics screen calculating spending trends and category breakdown
 /// from actual user transactions for Weekly, Monthly, and Yearly periods.
@@ -35,6 +37,7 @@ class _StatisticsScreenState extends ConsumerState<StatisticsScreen> {
         child: RefreshIndicator(
           onRefresh: () async {
             ref.invalidate(transactionsProvider);
+            ref.invalidate(expenseForecastProvider);
           },
           child: transactionsAsync.when(
             data: (allTransactions) {
@@ -297,6 +300,15 @@ class _StatisticsScreenState extends ConsumerState<StatisticsScreen> {
               .animate()
               .fadeIn(delay: 150.ms, duration: 400.ms)
               .scaleY(begin: 0.92, end: 1.0, delay: 150.ms, duration: 400.ms),
+
+          const SizedBox(height: AppSpacing.xl),
+
+          // ── AI Spending Forecast Card ──
+          _AiForecastCard(
+            forecastAsync: ref.watch(expenseForecastProvider),
+            currencySymbol: currencySymbol,
+            onRetry: () => ref.invalidate(expenseForecastProvider),
+          ).animate().fadeIn(delay: 200.ms, duration: 400.ms),
 
           const SizedBox(height: AppSpacing.xl),
 
@@ -966,6 +978,327 @@ class _CategoryProgressRow extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _AiForecastCard extends StatelessWidget {
+  final AsyncValue<ForecastSummary?> forecastAsync;
+  final String currencySymbol;
+  final VoidCallback onRetry;
+
+  const _AiForecastCard({
+    required this.forecastAsync,
+    required this.currencySymbol,
+    required this.onRetry,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return GlassCard(
+      borderRadius: AppRadius.xl,
+      padding: const EdgeInsets.all(AppSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.auto_awesome_rounded,
+                size: 18,
+                color: Colors.deepPurpleAccent.shade100,
+              ),
+              const SizedBox(width: AppSpacing.xs),
+              Text(
+                'Spending Forecast',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.deepPurple.withAlpha(45),
+                  borderRadius: AppRadius.smAll,
+                ),
+                child: Text(
+                  'AI Prediction',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: Colors.deepPurpleAccent.shade100,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppSpacing.md),
+          forecastAsync.when(
+            data: (summary) {
+              if (summary == null || summary.history.isEmpty) {
+                return Text(
+                  'Sign in and add monthly expenses to view your Neural Network spending forecast.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withAlpha(153),
+                  ),
+                );
+              }
+
+              final predicted = summary.prediction.predictedAmount;
+              final budgetPct = summary.predictedBudgetUsagePct;
+              final labels = [
+                ...summary.history.map((e) => e.label),
+                'Next (AI)',
+              ];
+              final values = [
+                ...summary.history.map((e) => e.amount),
+                predicted,
+              ];
+              final maxVal = values.fold<double>(
+                100.0,
+                (prev, curr) => curr > prev ? curr : prev,
+              );
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Predicted Next Month',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurface.withAlpha(153),
+                            ),
+                          ),
+                          Text(
+                            '$currencySymbol${predicted.toStringAsFixed(0)}',
+                            style: theme.textTheme.headlineSmall?.copyWith(
+                              color: Colors.deepPurpleAccent.shade100,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (budgetPct != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.md,
+                            vertical: AppSpacing.xs,
+                          ),
+                          decoration: BoxDecoration(
+                            color: (budgetPct > 100
+                                    ? theme.colorScheme.error
+                                    : AppColors.accentGreen)
+                                .withAlpha(38),
+                            borderRadius: AppRadius.mdAll,
+                          ),
+                          child: Text(
+                            '${budgetPct.toStringAsFixed(0)}% of budget',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: budgetPct > 100
+                                  ? theme.colorScheme.error
+                                  : AppColors.accentGreen,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: AppSpacing.md),
+                  if (summary.aiExplanation != null) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(AppSpacing.sm),
+                      decoration: BoxDecoration(
+                        color: Colors.deepPurple.withAlpha(28),
+                        borderRadius: AppRadius.mdAll,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Validation: ${summary.validationStatus.toUpperCase()} · Model: ${summary.modelVersion}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: Colors.deepPurpleAccent.shade100,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 10,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            summary.aiExplanation!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurface.withAlpha(190),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: AppSpacing.md),
+                  ],
+                  // Legend distinguishing actual vs AI predicted
+                  Row(
+                    children: [
+                      _LegendDot(
+                        color: AppColors.accentGreen,
+                        label: 'Actual Spend',
+                      ),
+                      const SizedBox(width: AppSpacing.md),
+                      _LegendDot(
+                        color: Colors.deepPurpleAccent.shade100,
+                        label: 'AI Predicted',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: AppSpacing.md),
+                  SizedBox(
+                    height: 160,
+                    child: BarChart(
+                      BarChartData(
+                        alignment: BarChartAlignment.spaceAround,
+                        maxY: maxVal * 1.25,
+                        borderData: FlBorderData(show: false),
+                        gridData: const FlGridData(show: false),
+                        titlesData: FlTitlesData(
+                          show: true,
+                          leftTitles: const AxisTitles(
+                            sideTitles: SideTitles(showTitles: false),
+                          ),
+                          rightTitles: const AxisTitles(
+                            sideTitles: SideTitles(showTitles: false),
+                          ),
+                          topTitles: const AxisTitles(
+                            sideTitles: SideTitles(showTitles: false),
+                          ),
+                          bottomTitles: AxisTitles(
+                            sideTitles: SideTitles(
+                              showTitles: true,
+                              reservedSize: 28,
+                              getTitlesWidget: (val, _) {
+                                final idx = val.toInt();
+                                if (idx < 0 || idx >= labels.length) {
+                                  return const SizedBox.shrink();
+                                }
+                                final isPredicted = idx == labels.length - 1;
+                                return Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Text(
+                                    labels[idx],
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      fontSize: 10,
+                                      color: isPredicted
+                                          ? Colors.deepPurpleAccent.shade100
+                                          : theme.colorScheme.onSurface
+                                              .withAlpha(153),
+                                      fontWeight: isPredicted
+                                          ? FontWeight.w700
+                                          : FontWeight.w400,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                        barGroups: values.asMap().entries.map((entry) {
+                          final isPredicted = entry.key == values.length - 1;
+                          return BarChartGroupData(
+                            x: entry.key,
+                            barRods: [
+                              BarChartRodData(
+                                toY: entry.value,
+                                width: 16,
+                                color: isPredicted
+                                    ? Colors.deepPurpleAccent.shade100
+                                    : AppColors.accentGreen,
+                                borderRadius: const BorderRadius.only(
+                                  topLeft: Radius.circular(6),
+                                  topRight: Radius.circular(6),
+                                ),
+                              ),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+            loading: () => Row(
+              children: [
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Text(
+                    'Waking up AI forecast engine...',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface.withAlpha(153),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            error: (err, _) => Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    err.toString(),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface.withAlpha(153),
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: onRetry,
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LegendDot extends StatelessWidget {
+  final Color color;
+  final String label;
+
+  const _LegendDot({
+    required this.color,
+    required this.label,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          label,
+          style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurface.withAlpha(179),
+              ),
+        ),
+      ],
     );
   }
 }

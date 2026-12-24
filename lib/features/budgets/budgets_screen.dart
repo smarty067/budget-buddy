@@ -3,10 +3,14 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../app/theme/design_tokens.dart';
+import '../../core/providers/auth_provider.dart';
 import '../../core/providers/currency_provider.dart';
 import '../../core/providers/data_providers.dart';
+import '../../core/providers/ml_provider.dart';
+import '../../core/services/budget_service.dart';
 import '../../shared/widgets/glass_card.dart';
 import 'widgets/add_budget_sheet.dart';
+import 'widgets/add_goal_money_sheet.dart';
 
 /// Budgets and Savings Goals screen (Wallet page).
 class BudgetsScreen extends ConsumerWidget {
@@ -19,6 +23,65 @@ class BudgetsScreen extends ConsumerWidget {
       backgroundColor: Colors.transparent,
       builder: (context) => AddBudgetSheet(initialIsGoal: isGoal),
     );
+  }
+
+  void _showAddMoneyDialog(BuildContext context, Map<String, dynamic> goal) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => AddGoalMoneySheet(goal: goal),
+    );
+  }
+
+  Future<void> _confirmDeleteGoal(
+    BuildContext context,
+    WidgetRef ref,
+    Map<String, dynamic> goal,
+  ) async {
+    final title = goal['title'] as String? ?? 'this goal';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Savings Goal?'),
+        content: Text('Are you sure you want to delete "$title"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      try {
+        final isGuest = ref.read(isGuestProvider);
+        await BudgetService.deleteGoal(
+          id: goal['id'] as String,
+          isGuest: isGuest,
+        );
+        ref.invalidate(savingsGoalsProvider);
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Deleted "$title"')),
+          );
+        }
+      } catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to delete goal: $e')),
+          );
+        }
+      }
+    }
   }
 
   IconData _getIconData(String? iconName) {
@@ -49,6 +112,7 @@ class BudgetsScreen extends ConsumerWidget {
     final goalsAsync = ref.watch(savingsGoalsProvider);
     final budgetsAsync = ref.watch(budgetsProvider);
     final totalsAsync = ref.watch(monthlyTotalsProvider);
+    final forecastAsync = ref.watch(expenseForecastProvider);
     final currencySymbol = ref.watch(currencySymbolProvider);
 
     return Scaffold(
@@ -124,6 +188,64 @@ class BudgetsScreen extends ConsumerWidget {
                 ),
 
                 const SizedBox(height: AppSpacing.xl),
+
+                // ── AI Budget & Savings Insight ──
+                forecastAsync.when(
+                  data: (summary) {
+                    if (summary == null) return const SizedBox.shrink();
+                    final predicted = summary.prediction.predictedAmount;
+                    final pct = summary.predictedBudgetUsagePct;
+                    final msg = summary.aiExplanation ??
+                        (pct != null
+                            ? 'AI predicts $currencySymbol${predicted.toStringAsFixed(0)} next month (~${pct.toStringAsFixed(0)}% of your monthly budget).'
+                            : 'AI predicts $currencySymbol${predicted.toStringAsFixed(0)} in upcoming monthly expenses.');
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: AppSpacing.xl),
+                      padding: const EdgeInsets.all(AppSpacing.lg),
+                      decoration: BoxDecoration(
+                        color: Colors.deepPurple.withAlpha(28),
+                        borderRadius: AppRadius.xlAll,
+                        border: Border.all(
+                          color: Colors.deepPurpleAccent.withAlpha(90),
+                        ),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.auto_awesome_rounded,
+                            size: 20,
+                            color: Colors.deepPurpleAccent.shade100,
+                          ),
+                          const SizedBox(width: AppSpacing.md),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'AI Budget & Savings Insight · ${summary.validationStatus.toUpperCase()}',
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: Colors.deepPurpleAccent.shade100,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  msg,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurface.withAlpha(200),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                  loading: () => const SizedBox.shrink(),
+                  error: (_, _) => const SizedBox.shrink(),
+                ),
 
                 // ── Savings Goals Section ──
                 Row(
@@ -254,6 +376,33 @@ class BudgetsScreen extends ConsumerWidget {
                                       style: theme.textTheme.bodyMedium?.copyWith(
                                         color: theme.colorScheme.onSurface.withAlpha(153),
                                       ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: AppSpacing.md),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: ElevatedButton.icon(
+                                        onPressed: () => _showAddMoneyDialog(context, g),
+                                        icon: const Icon(Icons.add_rounded, size: 18),
+                                        label: const Text('Add Money'),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: theme.colorScheme.primary,
+                                          foregroundColor: Colors.white,
+                                          padding: const EdgeInsets.symmetric(vertical: 10),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: AppRadius.lgAll,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: AppSpacing.sm),
+                                    IconButton(
+                                      onPressed: () => _confirmDeleteGoal(context, ref, g),
+                                      icon: const Icon(Icons.delete_outline_rounded),
+                                      color: theme.colorScheme.error,
+                                      tooltip: 'Delete goal',
                                     ),
                                   ],
                                 ),

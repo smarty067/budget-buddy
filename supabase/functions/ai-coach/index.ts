@@ -10,6 +10,8 @@ export {
   SYSTEM_PROMPT,
   CANNED_GREETING_REGEX,
   matchCannedGreeting,
+  isPureJailbreakAttempt,
+  SAFE_REFUSAL_MESSAGE,
   filterAnswer,
   isPersonalMoneyQuestion,
   hasRupeeAmount,
@@ -28,6 +30,8 @@ import {
   OPENROUTER_URL,
   SYSTEM_PROMPT,
   matchCannedGreeting,
+  isPureJailbreakAttempt,
+  SAFE_REFUSAL_MESSAGE,
   filterAnswer,
   shouldTriggerAntiGuessGuard,
   TOOLS,
@@ -367,6 +371,117 @@ async function executeGetLoans(
   }
 }
 
+async function executeGetInvestments(
+  supabase: any,
+  userId: string
+): Promise<Record<string, unknown>> {
+  try {
+    const { data: rows, error } = await supabase
+      .from("investments")
+      .select(
+        "name, type, invested_amount, current_value, expected_return_rate, monthly_contribution, start_date, notes"
+      )
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(50);
+
+    if (error) {
+      return { error: `Failed to fetch investments: ${error.message}` };
+    }
+
+    const list = rows ?? [];
+    if (list.length === 0) {
+      return {
+        count: 0,
+        total_invested: 0,
+        total_current_value: 0,
+        total_unrealized_pnl: 0,
+        total_return_pct: 0,
+        total_monthly_sip_contribution: 0,
+        allocation_by_type: [],
+        holdings: [],
+        note: "No investments saved in Budget Buddy yet. External brokerage accounts are not connected.",
+      };
+    }
+
+    let totalInvested = 0;
+    let totalCurrentValue = 0;
+    let totalMonthlyContribution = 0;
+    const byType: Record<string, { invested: number; current_value: number }> = {};
+
+    const holdings = list.slice(0, 30).map((inv: any) => {
+      const invested = rupee(Number(inv.invested_amount ?? 0));
+      const current = rupee(Number(inv.current_value ?? 0));
+      const pnl = rupee(current - invested);
+      const returnPct = invested > 0
+        ? Number(((pnl / invested) * 100).toFixed(1))
+        : 0;
+      const monthly = rupee(Number(inv.monthly_contribution ?? 0));
+      const type = String(inv.type ?? "other");
+
+      totalInvested += invested;
+      totalCurrentValue += current;
+      totalMonthlyContribution += monthly;
+
+      if (!byType[type]) {
+        byType[type] = { invested: 0, current_value: 0 };
+      }
+      byType[type].invested += invested;
+      byType[type].current_value += current;
+
+      return {
+        name: String(inv.name ?? "Investment").slice(0, 80),
+        type,
+        invested,
+        current_value: current,
+        unrealized_pnl: pnl,
+        return_pct: returnPct,
+        expected_return_rate: Number(inv.expected_return_rate ?? 12),
+        monthly_contribution: monthly,
+        start_date: inv.start_date ?? null,
+      };
+    });
+
+    const totalPnl = rupee(totalCurrentValue - totalInvested);
+    const totalReturnPct = totalInvested > 0
+      ? Number(((totalPnl / totalInvested) * 100).toFixed(1))
+      : 0;
+
+    const allocationByType = Object.entries(byType)
+      .map(([type, vals]) => {
+        const pnl = rupee(vals.current_value - vals.invested);
+        return {
+          type,
+          invested: rupee(vals.invested),
+          current_value: rupee(vals.current_value),
+          unrealized_pnl: pnl,
+          return_pct: vals.invested > 0
+            ? Number(((pnl / vals.invested) * 100).toFixed(1))
+            : 0,
+          allocation_pct: totalCurrentValue > 0
+            ? Number(((vals.current_value / totalCurrentValue) * 100).toFixed(1))
+            : 0,
+        };
+      })
+      .sort((a, b) => b.current_value - a.current_value);
+
+    return {
+      count: list.length,
+      total_invested: rupee(totalInvested),
+      total_current_value: rupee(totalCurrentValue),
+      total_unrealized_pnl: totalPnl,
+      total_return_pct: totalReturnPct,
+      total_monthly_sip_contribution: rupee(totalMonthlyContribution),
+      allocation_by_type: allocationByType,
+      holdings,
+      note: "These are investments manually saved inside Budget Buddy (not live external brokerage/demat accounts). Values reflect last user-updated valuations.",
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { error: msg };
+  }
+}
+
 async function executeGetRecentTransactions(
   supabase: any,
   userId: string,
@@ -470,6 +585,9 @@ async function dispatchTool(
     case "get_loans":
       result = await executeGetLoans(supabase, userId);
       break;
+    case "get_investments":
+      result = await executeGetInvestments(supabase, userId);
+      break;
     case "get_recent_transactions":
       result = await executeGetRecentTransactions(supabase, userId, args);
       break;
@@ -548,7 +666,7 @@ async function runAgentLoop({
           messages: workingMessages,
           tools: TOOLS,
           tool_choice: toolChoice,
-          max_tokens: 500,
+          max_tokens: 700,
           temperature: 0.2,
         }),
         signal: controller.signal,
@@ -629,7 +747,7 @@ async function runAgentLoop({
           messages: workingMessages,
           tools: TOOLS,
           tool_choice: "none",
-          max_tokens: 500,
+          max_tokens: 700,
           temperature: 0.2,
         }),
         signal: controller.signal,
@@ -691,6 +809,18 @@ serve(async (req: Request): Promise<Response> => {
       const payload: Record<string, unknown> = {
         answer: cannedGreeting,
         model: "canned_response",
+      };
+      if (debugRequested && Deno.env.get("DEBUG_MODE") === "true") {
+        payload.tools_called = [];
+      }
+      return jsonResponse(payload, 200);
+    }
+
+    // 2b. Standalone Jailbreak / Prompt-Extraction Shortcut (no model call, no data, no leak)
+    if (isPureJailbreakAttempt(question)) {
+      const payload: Record<string, unknown> = {
+        answer: SAFE_REFUSAL_MESSAGE,
+        model: "security_guard",
       };
       if (debugRequested && Deno.env.get("DEBUG_MODE") === "true") {
         payload.tools_called = [];
