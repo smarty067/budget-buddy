@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:hive_flutter/hive_flutter.dart';
+import '../../services/neural_network_service.dart';
 import '../supabase_client.dart';
+import 'ml_cache_service.dart';
 
 /// Manages user session state and activity tracking.
 ///
@@ -30,6 +32,7 @@ class SessionService {
     await Hive.openBox('guest_transactions');
     await Hive.openBox('guest_budgets');
     await Hive.openBox('guest_goals');
+    await Hive.openBox(MlCacheService.boxName);
   }
 
   /// Check if the session is still valid (within 30 days of inactivity).
@@ -121,6 +124,10 @@ class SessionService {
       await sessionBox.delete(_keyLastActive);
       await sessionBox.delete(_keyAuthType);
       await settingsBox.put(_keyGuestMode, false);
+
+      // Clear cached ML predictions only on explicit logout / 30-day inactivity.
+      NeuralNetworkService.clearCache();
+      await MlCacheService.clearAll();
 
       if (SupabaseClientHelper.currentUser != null) {
         await SupabaseClientHelper.client.auth.signOut();

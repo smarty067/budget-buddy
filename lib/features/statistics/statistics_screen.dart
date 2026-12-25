@@ -7,7 +7,9 @@ import '../../app/theme/design_tokens.dart';
 import '../../core/providers/currency_provider.dart';
 import '../../core/providers/data_providers.dart';
 import '../../core/providers/ml_provider.dart';
+import '../../services/neural_network_service.dart';
 import '../../shared/widgets/glass_card.dart';
+import '../../shared/widgets/ml_status_card.dart';
 
 /// Dynamic, real-time statistics screen calculating spending trends and category breakdown
 /// from actual user transactions for Weekly, Monthly, and Yearly periods.
@@ -36,6 +38,7 @@ class _StatisticsScreenState extends ConsumerState<StatisticsScreen> {
       body: SafeArea(
         child: RefreshIndicator(
           onRefresh: () async {
+            NeuralNetworkService.clearCache();
             ref.invalidate(transactionsProvider);
             ref.invalidate(expenseForecastProvider);
           },
@@ -307,7 +310,10 @@ class _StatisticsScreenState extends ConsumerState<StatisticsScreen> {
           _AiForecastCard(
             forecastAsync: ref.watch(expenseForecastProvider),
             currencySymbol: currencySymbol,
-            onRetry: () => ref.invalidate(expenseForecastProvider),
+            onRetry: () {
+              NeuralNetworkService.clearCache();
+              ref.invalidate(expenseForecastProvider);
+            },
           ).animate().fadeIn(delay: 200.ms, duration: 400.ms),
 
           const SizedBox(height: AppSpacing.xl),
@@ -1065,6 +1071,50 @@ class _AiForecastCard extends StatelessWidget {
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (summary.isStale) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: AppSpacing.sm),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AppSpacing.sm,
+                        vertical: AppSpacing.xs,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withAlpha(32),
+                        borderRadius: AppRadius.mdAll,
+                        border: Border.all(color: Colors.amber.withAlpha(90)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.history_rounded,
+                            size: 16,
+                            color: Colors.amber.shade300,
+                          ),
+                          const SizedBox(width: AppSpacing.xs),
+                          Expanded(
+                            child: Text(
+                              summary.staleErrorMessage != null
+                                  ? 'Saved forecast${summary.updatedAt != null ? " (${DateFormat('d MMM HH:mm').format(summary.updatedAt!.toLocal())})" : ""}: ${summary.staleErrorMessage}'
+                                  : 'Showing saved forecast.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 11,
+                                color: Colors.amber.shade200,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: onRetry,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: const Text('Retry', style: TextStyle(fontSize: 11)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -1084,6 +1134,15 @@ class _AiForecastCard extends StatelessWidget {
                               fontWeight: FontWeight.w700,
                             ),
                           ),
+                          if (summary.updatedAt != null)
+                            Text(
+                              'Updated ${DateFormat('d MMM, HH:mm').format(summary.updatedAt!.toLocal())} · ${summary.explanationSource == 'llm_inference' ? 'ML + ${summary.llmModelUsed ?? 'LLM'}' : summary.explanationSource == 'ml_proxy_fallback' ? 'ML raw (no LLM)' : 'ML (${summary.explanationSource})'}',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 10,
+                                color:
+                                    theme.colorScheme.onSurface.withAlpha(128),
+                              ),
+                            ),
                         ],
                       ),
                       if (budgetPct != null)
@@ -1250,21 +1309,10 @@ class _AiForecastCard extends StatelessWidget {
                 ),
               ],
             ),
-            error: (err, _) => Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    err.toString(),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withAlpha(153),
-                    ),
-                  ),
-                ),
-                TextButton(
-                  onPressed: onRetry,
-                  child: const Text('Retry'),
-                ),
-              ],
+            error: (err, _) => MlStatusErrorCard(
+              error: err,
+              defaultTitle: 'Forecast Unavailable',
+              onRetry: onRetry,
             ),
           ),
         ],

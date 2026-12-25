@@ -263,21 +263,49 @@ class NeuralNetworkService {
   static Future<Map<String, dynamic>> _invokeFunction({
     required String functionName,
     required Map<String, dynamic> body,
+    bool retriedAuth = false,
   }) async {
     final user = SupabaseClientHelper.currentUser;
     if (user == null) {
       throw const NeuralNetworkException(
         'Sign in to use cloud AI predictions.',
         code: 'auth_required',
+        failingStage: 'supabase_auth',
       );
     }
 
+    // Proactively refresh an expired Supabase JWT without ever signing out on failure.
+    final session = SupabaseClientHelper.client.auth.currentSession;
+    if (session != null && session.isExpired) {
+      try {
+        await SupabaseClientHelper.client.auth
+            .refreshSession()
+            .timeout(const Duration(seconds: 15));
+      } on TimeoutException {
+        throw const NeuralNetworkException(
+          'Session refresh timed out. You are still signed in; please retry.',
+          code: 'timeout',
+          failingStage: 'supabase_auth_refresh',
+        );
+      } on SocketException {
+        throw const NeuralNetworkException(
+          'Unable to reach authentication service. Check your connection and retry.',
+          code: 'offline',
+          failingStage: 'supabase_auth_refresh',
+        );
+      } catch (_) {
+        // Keep the user signed in; let the call proceed or fail explicitly below.
+      }
+    }
+
+    final sw = Stopwatch()..start();
     try {
       final response = await _withRetry(
         () => SupabaseClientHelper.client.functions
             .invoke(functionName, body: body)
             .timeout(AppConstants.mlRequestTimeout),
       );
+      sw.stop();
 
       final data = response.data;
       if (data is Map<String, dynamic>) {
@@ -285,78 +313,189 @@ class NeuralNetworkService {
           throw NeuralNetworkException(
             data['error'] as String,
             code: 'server_error',
+            failingStage: data['failing_stage'] as String? ?? functionName,
+            httpStatus: response.status,
+            elapsedMs: sw.elapsedMilliseconds,
           );
         }
         return data;
       }
 
-      throw const NeuralNetworkException(
-        'Unexpected response format from AI proxy.',
+      throw NeuralNetworkException(
+        'Unexpected response format from AI service.',
         code: 'invalid_json',
+        failingStage: functionName,
+        httpStatus: response.status,
+        elapsedMs: sw.elapsedMilliseconds,
       );
     } on NeuralNetworkException {
       rethrow;
     } on FunctionException catch (e) {
+      sw.stop();
       final status = e.status;
+      final detailMap = e.details is Map<String, dynamic>
+          ? e.details as Map<String, dynamic>
+          : null;
       final detail = _extractError(e.details);
+      final stage = detailMap?['failing_stage'] as String? ?? functionName;
+      final upstreamStatus = (detailMap?['upstream_status'] as num?)?.toInt();
+
+      // Safe diagnostic log (no tokens, keys, or personal data).
+      debugPrint(
+        '[NeuralNetworkService] fn=$functionName stage=$stage status=$status upstream=$upstreamStatus elapsed_ms=${sw.elapsedMilliseconds}',
+      );
+
+      if (stage == 'render_auth' ||
+          (status == 502 && (upstreamStatus == 401 || upstreamStatus == 403))) {
+        throw NeuralNetworkException(
+          'AI prediction backend rejected server API key (Render HTTP ${upstreamStatus ?? 401}). Your account is still signed in.',
+          code: 'render_auth',
+          failingStage: 'render_auth',
+          httpStatus: upstreamStatus ?? status,
+          elapsedMs: sw.elapsedMilliseconds,
+        );
+      }
+
       if (status == 401) {
-        throw const NeuralNetworkException(
-          'Session expired. Please sign in again for AI predictions.',
+        // Attempt a single transparent session refresh if not yet retried.
+        if (!retriedAuth) {
+          try {
+            final refreshed = await SupabaseClientHelper.client.auth
+                .refreshSession()
+                .timeout(const Duration(seconds: 15));
+            if (refreshed.session != null) {
+              return await _invokeFunction(
+                functionName: functionName,
+                body: body,
+                retriedAuth: true,
+              );
+            }
+          } catch (_) {
+            // Never sign the user out on refresh failure.
+          }
+        }
+        throw NeuralNetworkException(
+          detail ??
+              'Supabase session could not be verified (HTTP 401). Please retry or sign in again if needed.',
           code: 'unauthorized',
+          failingStage: 'supabase_auth',
+          httpStatus: 401,
+          elapsedMs: sw.elapsedMilliseconds,
         );
       } else if (status == 503) {
         throw NeuralNetworkException(
           detail ?? 'ML backend secret is not configured on the server.',
           code: 'not_configured',
+          failingStage: stage,
+          httpStatus: 503,
+          elapsedMs: sw.elapsedMilliseconds,
         );
       } else if (status == 504) {
-        throw const NeuralNetworkException(
-          'AI engine is waking up (cold start). Please try again shortly.',
+        throw NeuralNetworkException(
+          detail ??
+              'AI engine is waking up (timeout after ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s). Please retry.',
           code: 'timeout',
+          failingStage: stage,
+          httpStatus: 504,
+          elapsedMs: sw.elapsedMilliseconds,
         );
       } else if (status == 422 || status == 400) {
         throw NeuralNetworkException(
           detail ?? 'Invalid transaction input for AI model.',
           code: 'validation',
+          failingStage: stage,
+          httpStatus: status,
+          elapsedMs: sw.elapsedMilliseconds,
         );
       }
       throw NeuralNetworkException(
         detail ?? 'AI prediction service unavailable (HTTP $status).',
         code: 'http_$status',
+        failingStage: stage,
+        httpStatus: status,
+        elapsedMs: sw.elapsedMilliseconds,
       );
     } on TimeoutException {
-      throw const NeuralNetworkException(
-        'AI engine is waking up (timeout). Please try again.',
+      sw.stop();
+      throw NeuralNetworkException(
+        'AI engine timed out after ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)}s (cold start). You are still signed in; please retry.',
         code: 'timeout',
+        failingStage: functionName,
+        elapsedMs: sw.elapsedMilliseconds,
       );
     } on SocketException {
-      throw const NeuralNetworkException(
-        'Offline: unable to reach AI prediction service.',
+      sw.stop();
+      throw NeuralNetworkException(
+        'Unable to connect to AI prediction service right now. Check your internet and tap Retry.',
         code: 'offline',
+        failingStage: functionName,
+        elapsedMs: sw.elapsedMilliseconds,
+      );
+    } on http.ClientException {
+      sw.stop();
+      throw NeuralNetworkException(
+        'Connection interrupted while reaching AI service. Tap Retry to try again.',
+        code: 'offline',
+        failingStage: functionName,
+        elapsedMs: sw.elapsedMilliseconds,
       );
     } catch (e) {
+      sw.stop();
       if (e is NeuralNetworkException) rethrow;
-      debugPrint('[NeuralNetworkService] _invokeProxy error: $e');
-      throw const NeuralNetworkException(
-        'AI prediction failed. You can continue manually.',
+      debugPrint(
+        '[NeuralNetworkService] fn=$functionName stage=client_error elapsed_ms=${sw.elapsedMilliseconds} err=${e.runtimeType}',
+      );
+      throw NeuralNetworkException(
+        'AI prediction failed (stage: $functionName). You can continue manually.',
         code: 'unknown',
+        failingStage: functionName,
+        elapsedMs: sw.elapsedMilliseconds,
       );
     }
   }
 
+  /// Returns true when [e] represents an upstream 401/403 credential failure
+  /// that must NOT be automatically retried.
+  static bool isNonRetryableUpstreamAuth(FunctionException e) {
+    final status = e.status;
+    if (status == 401 || status == 403) return true;
+    final details = e.details;
+    if (details is Map) {
+      final stage = details['failing_stage'];
+      final upstream = details['upstream_status'];
+      if (stage == 'render_auth' || upstream == 401 || upstream == 403) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static Future<T> _withRetry<T>(Future<T> Function() fn) async {
+    return withRetry(fn);
+  }
+
+  /// Retries once on transient cold-start timeouts or non-auth 502/504 errors.
+  /// Never retries 4xx or upstream 401/403 credential errors.
+  @visibleForTesting
+  static Future<T> withRetry<T>(
+    Future<T> Function() fn, {
+    Duration delay = const Duration(seconds: 2),
+  }) async {
     try {
       return await fn();
     } on TimeoutException {
       // Single retry for Render free-tier cold-start delays
-      await Future<void>.delayed(const Duration(seconds: 2));
+      await Future<void>.delayed(delay);
       return await fn();
     } on SocketException {
-      await Future<void>.delayed(const Duration(seconds: 1));
+      await Future<void>.delayed(delay);
       return await fn();
     } on FunctionException catch (e) {
+      if (isNonRetryableUpstreamAuth(e)) {
+        rethrow;
+      }
       if (e.status == 502 || e.status == 504) {
-        await Future<void>.delayed(const Duration(seconds: 2));
+        await Future<void>.delayed(delay);
         return await fn();
       }
       rethrow;
@@ -408,8 +547,17 @@ class _CacheEntry<T> {
 class NeuralNetworkException implements Exception {
   final String message;
   final String code;
+  final String? failingStage;
+  final int? httpStatus;
+  final int? elapsedMs;
 
-  const NeuralNetworkException(this.message, {this.code = 'error'});
+  const NeuralNetworkException(
+    this.message, {
+    this.code = 'error',
+    this.failingStage,
+    this.httpStatus,
+    this.elapsedMs,
+  });
 
   @override
   String toString() => message;

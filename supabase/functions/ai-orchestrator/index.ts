@@ -29,11 +29,34 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
 }
 
+interface ApiKeyCandidate {
+  source: string;
+  value: string;
+}
+
+function selectApiKey(): ApiKeyCandidate | null {
+  const names = ["ML_API_KEY", "RENDER_API_KEY", "NEURAL_NETWORK_API_KEY"];
+  for (const name of names) {
+    const val = (Deno.env.get(name) ?? "").trim();
+    if (val) {
+      return { source: name, value: val };
+    }
+  }
+  return null;
+}
+
 async function callRenderEndpoint(
   endpoint: string,
   payload: unknown,
-  mlApiKey: string
-): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+  key: ApiKeyCandidate
+): Promise<{
+  ok: boolean;
+  status: number;
+  data: Record<string, unknown>;
+  keySource: string;
+  elapsedMs: number;
+}> {
+  const renderStart = Date.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 45_000);
   try {
@@ -41,7 +64,7 @@ async function callRenderEndpoint(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-API-Key": mlApiKey,
+        "X-API-Key": key.value,
       },
       body: JSON.stringify(payload ?? {}),
       signal: controller.signal,
@@ -53,10 +76,25 @@ async function callRenderEndpoint(
     } catch {
       parsed = { raw: text.slice(0, 300) };
     }
-    return { ok: res.ok, status: res.status, data: parsed };
+    return {
+      ok: res.ok,
+      status: res.status,
+      data: parsed,
+      keySource: key.source,
+      elapsedMs: Date.now() - renderStart,
+    };
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+interface LlmEvalResult {
+  agrees_with_nn: boolean;
+  ai_explanation: string;
+  warnings: string[];
+  explanation_source: "llm_inference" | "deterministic_fallback";
+  llm_model_used: string | null;
+  llm_elapsed_ms: number;
 }
 
 async function evaluateWithLlm(params: {
@@ -64,12 +102,18 @@ async function evaluateWithLlm(params: {
   nnOutput: Record<string, unknown>;
   validation: ValidationResult;
   profile: ReturnType<typeof buildUserSpendingProfile>;
-}) {
+}): Promise<LlmEvalResult> {
+  const llmStart = Date.now();
   const openRouterKey = (Deno.env.get("OPENROUTER_API_KEY") ?? "").trim();
   const aiModel = Deno.env.get("AI_MODEL") ?? DEFAULT_LLM_MODEL;
 
   if (!openRouterKey) {
-    return buildDeterministicFallbackExplanation(params.validation);
+    return {
+      ...buildDeterministicFallbackExplanation(params.validation),
+      explanation_source: "deterministic_fallback",
+      llm_model_used: null,
+      llm_elapsed_ms: Date.now() - llmStart,
+    };
   }
 
   const messages = buildLlmEvaluationMessages(params);
@@ -100,41 +144,83 @@ async function evaluateWithLlm(params: {
         if ((res.status === 502 || res.status === 504) && attempt === 0) {
           continue;
         }
-        return buildDeterministicFallbackExplanation(params.validation);
+        console.warn(
+          `[ai-orchestrator] stage=llm_evaluation upstream_status=${res.status} fallback=true`
+        );
+        return {
+          ...buildDeterministicFallbackExplanation(params.validation),
+          explanation_source: "deterministic_fallback",
+          llm_model_used: null,
+          llm_elapsed_ms: Date.now() - llmStart,
+        };
       }
 
       const json = await res.json();
+      const modelUsed =
+        typeof json?.model === "string" ? json.model : aiModel;
       const content = String(json?.choices?.[0]?.message?.content ?? "");
       if (json?.usage?.total_tokens) {
         console.log(
-          `[ai-orchestrator] LLM evaluation tokens=${json.usage.total_tokens}`
+          `[ai-orchestrator] llm_model=${modelUsed} tokens=${json.usage.total_tokens}`
         );
       }
-      return parseLlmEvaluationResponse(content, params.validation);
+      const parsed = parseLlmEvaluationResponse(content, params.validation);
+      const usedFallback =
+        parsed.ai_explanation ===
+        buildDeterministicFallbackExplanation(params.validation).ai_explanation;
+      return {
+        ...parsed,
+        explanation_source: usedFallback
+          ? "deterministic_fallback"
+          : "llm_inference",
+        llm_model_used: modelUsed,
+        llm_elapsed_ms: Date.now() - llmStart,
+      };
     } catch {
       if (attempt === 0) continue;
-      return buildDeterministicFallbackExplanation(params.validation);
+      return {
+        ...buildDeterministicFallbackExplanation(params.validation),
+        explanation_source: "deterministic_fallback",
+        llm_model_used: null,
+        llm_elapsed_ms: Date.now() - llmStart,
+      };
     } finally {
       clearTimeout(timeoutId);
     }
   }
 
-  return buildDeterministicFallbackExplanation(params.validation);
+  return {
+    ...buildDeterministicFallbackExplanation(params.validation),
+    explanation_source: "deterministic_fallback",
+    llm_model_used: null,
+    llm_elapsed_ms: Date.now() - llmStart,
+  };
 }
 
 serve(async (req: Request): Promise<Response> => {
+  const startedAt = Date.now();
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
   }
   if (req.method !== "POST") {
-    return jsonResponse({ error: "Method not allowed" }, 405);
+    return jsonResponse(
+      { error: "Method not allowed", failing_stage: "request_validation" },
+      405
+    );
   }
 
   try {
     // 1. Validate Supabase JWT
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) {
-      return jsonResponse({ error: "Unauthorized" }, 401);
+      return jsonResponse(
+        {
+          error: "Unauthorized: missing Authorization header",
+          failing_stage: "supabase_auth",
+          elapsed_ms: Date.now() - startedAt,
+        },
+        401
+      );
     }
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
@@ -147,7 +233,17 @@ serve(async (req: Request): Promise<Response> => {
     const token = authHeader.replace(/^Bearer\s+/i, "");
     const { data: userData, error: userError } = await supabase.auth.getUser(token);
     if (userError || !userData?.user) {
-      return jsonResponse({ error: "Unauthorized" }, 401);
+      console.warn(
+        `[ai-orchestrator] stage=supabase_auth status=401 elapsed_ms=${Date.now() - startedAt}`
+      );
+      return jsonResponse(
+        {
+          error: "Unauthorized: invalid or expired Supabase session",
+          failing_stage: "supabase_auth",
+          elapsed_ms: Date.now() - startedAt,
+        },
+        401
+      );
     }
     const userId = userData.user.id;
 
@@ -255,17 +351,15 @@ serve(async (req: Request): Promise<Response> => {
     const payload = (body.payload as Record<string, unknown>) ?? {};
     const skipLlm = body.skip_llm === true;
 
-    const mlApiKey = (
-      Deno.env.get("ML_API_KEY") ??
-      Deno.env.get("NEURAL_NETWORK_API_KEY") ??
-      ""
-    ).trim();
+    const selectedKey = selectApiKey();
 
-    if (!mlApiKey) {
+    if (!selectedKey) {
       return jsonResponse(
         {
           error:
-            "ML_API_KEY is not configured on the server proxy. Set it in Supabase Secrets.",
+            "ML_API_KEY (or RENDER_API_KEY) is not configured on the server proxy.",
+          failing_stage: "config",
+          elapsed_ms: Date.now() - startedAt,
         },
         503
       );
@@ -276,13 +370,16 @@ serve(async (req: Request): Promise<Response> => {
       endpoint !== "/predict/forecast" &&
       endpoint !== "/predict/anomaly"
     ) {
-      return jsonResponse({ error: "Unsupported ML endpoint" }, 400);
+      return jsonResponse(
+        { error: "Unsupported ML endpoint", failing_stage: "request_validation" },
+        400
+      );
     }
 
     // Call Render Neural Network + fetch user's real Supabase financial data in parallel
     const [nnRes, txRes, budgetsRes, goalsRes, loansRes, invRes, catRes, modelVerRes] =
       await Promise.all([
-        callRenderEndpoint(endpoint, payload, mlApiKey),
+        callRenderEndpoint(endpoint, payload, selectedKey),
         supabase
           .from("transactions")
           .select("id, type, amount, note, transaction_date, categories(name)")
@@ -313,12 +410,30 @@ serve(async (req: Request): Promise<Response> => {
       ]);
 
     if (!nnRes.ok) {
+      const isUpstreamAuth = nnRes.status === 401 || nnRes.status === 403;
+      const failingStage = isUpstreamAuth ? "render_auth" : "render_upstream";
+      console.warn(
+        `[ai-orchestrator] endpoint=${endpoint} stage=${failingStage} key_source=${nnRes.keySource} upstream_status=${nnRes.status} render_elapsed_ms=${nnRes.elapsedMs}`
+      );
+      // NEVER forward upstream Render 401/403 as HTTP 401/403 so Flutter does not treat it as an expired Supabase session.
+      const clientStatus = isUpstreamAuth
+        ? 502
+        : nnRes.status >= 500
+        ? 502
+        : nnRes.status;
       return jsonResponse(
         {
-          error: `ML backend returned HTTP ${nnRes.status}`,
+          error: isUpstreamAuth
+            ? `ML backend rejected server API key (Render HTTP ${nnRes.status}). Verify ML_API_KEY/RENDER_API_KEY in Supabase Secrets matches Render.`
+            : `ML backend returned HTTP ${nnRes.status}`,
+          failing_stage: failingStage,
+          upstream_status: nnRes.status,
+          key_source: nnRes.keySource,
+          render_elapsed_ms: nnRes.elapsedMs,
+          elapsed_ms: Date.now() - startedAt,
           details: nnRes.data,
         },
-        nnRes.status >= 500 ? 502 : nnRes.status
+        clientStatus
       );
     }
 
@@ -406,8 +521,13 @@ serve(async (req: Request): Promise<Response> => {
         ?.version ?? "current";
 
     // LLM Consistency Evaluation (skip optional LLM call for batch anomaly checks if requested)
-    const llmEval = skipLlm
-      ? buildDeterministicFallbackExplanation(validation)
+    const llmEval: LlmEvalResult = skipLlm
+      ? {
+          ...buildDeterministicFallbackExplanation(validation),
+          explanation_source: "deterministic_fallback",
+          llm_model_used: null,
+          llm_elapsed_ms: 0,
+        }
       : await evaluateWithLlm({
           predictionType,
           nnOutput: nnRes.data,
@@ -476,17 +596,42 @@ serve(async (req: Request): Promise<Response> => {
       confidence: nnConfidence,
       warnings,
       model_version: activeVersion,
+      meta: {
+        prediction_source: "render_model_inference",
+        explanation_source: skipLlm ? "skipped" : llmEval.explanation_source,
+        llm_model_used: llmEval.llm_model_used,
+        key_source: nnRes.keySource,
+        render_elapsed_ms: nnRes.elapsedMs,
+        llm_elapsed_ms: llmEval.llm_elapsed_ms,
+        total_elapsed_ms: Date.now() - startedAt,
+      },
     });
   } catch (err: unknown) {
     const isAbort = err instanceof DOMException && err.name === "AbortError";
     if (isAbort) {
+      console.warn(
+        `[ai-orchestrator] stage=render_timeout elapsed_ms=${Date.now() - startedAt}`
+      );
       return jsonResponse(
-        { error: "AI orchestrator timed out (cold start). Please retry." },
+        {
+          error: "AI orchestrator timed out (cold start). Please retry.",
+          failing_stage: "render_timeout",
+          elapsed_ms: Date.now() - startedAt,
+        },
         504
       );
     }
     const msg = err instanceof Error ? err.message : String(err);
-    console.error("[ai-orchestrator] Error:", msg);
-    return jsonResponse({ error: "Hybrid AI service temporarily unavailable" }, 502);
+    console.error(
+      `[ai-orchestrator] stage=internal elapsed_ms=${Date.now() - startedAt} err=${msg}`
+    );
+    return jsonResponse(
+      {
+        error: "Hybrid AI service temporarily unavailable",
+        failing_stage: "internal",
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502
+    );
   }
 });

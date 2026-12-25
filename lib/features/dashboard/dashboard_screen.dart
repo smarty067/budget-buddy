@@ -11,6 +11,7 @@ import '../../core/providers/dashboard_tab_provider.dart';
 import '../../core/providers/ml_provider.dart';
 import '../../services/neural_network_service.dart';
 import '../../shared/widgets/glass_card.dart';
+import '../../shared/widgets/ml_status_card.dart';
 import 'widgets/add_transaction_sheet.dart';
 
 /// Dashboard home screen with dynamic balance display, quick actions, and recent activity.
@@ -145,7 +146,7 @@ class DashboardScreen extends ConsumerWidget {
     final totalsAsync = ref.watch(monthlyTotalsProvider);
     final transactionsAsync = ref.watch(transactionsProvider);
     final budgetsAsync = ref.watch(budgetsProvider);
-    final insightsAsync = ref.watch(aiFinancialInsightsProvider);
+    final insightsAsync = ref.watch(aiFinancialInsightsStateProvider);
     final anomaliesAsync = ref.watch(recentAnomaliesProvider);
     final currencySymbol = ref.watch(currencySymbolProvider);
 
@@ -166,12 +167,13 @@ class DashboardScreen extends ConsumerWidget {
       body: SafeArea(
         child: RefreshIndicator(
           onRefresh: () async {
+            NeuralNetworkService.clearCache();
             ref.invalidate(monthlyTotalsProvider);
             ref.invalidate(transactionsProvider);
             ref.invalidate(budgetsProvider);
             ref.invalidate(expenseForecastProvider);
             ref.invalidate(recentAnomaliesProvider);
-            ref.invalidate(aiFinancialInsightsProvider);
+            ref.invalidate(aiFinancialInsightsStateProvider);
           },
           color: theme.colorScheme.primary,
           child: SingleChildScrollView(
@@ -402,9 +404,10 @@ class DashboardScreen extends ConsumerWidget {
                   _AiInsightsSection(
                     insightsAsync: insightsAsync,
                     onRetry: () {
+                      NeuralNetworkService.clearCache();
                       ref.invalidate(expenseForecastProvider);
                       ref.invalidate(recentAnomaliesProvider);
-                      ref.invalidate(aiFinancialInsightsProvider);
+                      ref.invalidate(aiFinancialInsightsStateProvider);
                     },
                   ).animate().fadeIn(delay: 550.ms, duration: 400.ms),
                   const SizedBox(height: AppSpacing.xl),
@@ -816,13 +819,20 @@ class _BudgetProgressCard extends StatelessWidget {
 }
 
 class _AiInsightsSection extends StatelessWidget {
-  final AsyncValue<List<AiFinancialInsight>> insightsAsync;
+  final AsyncValue<AiInsightsState> insightsAsync;
   final VoidCallback onRetry;
 
   const _AiInsightsSection({
     required this.insightsAsync,
     required this.onRetry,
   });
+
+  String _formatUpdated(DateTime dt) {
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    return '${local.day}/${local.month} $hh:$mm';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -868,7 +878,8 @@ class _AiInsightsSection extends StatelessWidget {
           ),
           const SizedBox(height: AppSpacing.md),
           insightsAsync.when(
-            data: (insights) {
+            data: (state) {
+              final insights = state.insights;
               if (insights.isEmpty) {
                 return Text(
                   'Record more expenses to unlock personalized ML spending forecasts and anomaly checks.',
@@ -878,49 +889,107 @@ class _AiInsightsSection extends StatelessWidget {
                 );
               }
               return Column(
-                children: insights.take(3).map((insight) {
-                  final color = insight.severity == InsightSeverity.warning
-                      ? Colors.amber.shade300
-                      : insight.severity == InsightSeverity.positive
-                          ? AppColors.accentGreen
-                          : Colors.deepPurpleAccent.shade100;
-                  final icon = insight.severity == InsightSeverity.warning
-                      ? Icons.warning_amber_rounded
-                      : insight.severity == InsightSeverity.positive
-                          ? Icons.check_circle_outline_rounded
-                          : Icons.insights_rounded;
-
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: AppSpacing.sm),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(icon, size: 18, color: color),
-                        const SizedBox(width: AppSpacing.sm),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                insight.title,
-                                style: theme.textTheme.labelLarge?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              Text(
-                                insight.message,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color:
-                                      theme.colorScheme.onSurface.withAlpha(179),
-                                ),
-                              ),
-                            ],
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (state.isStale) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: AppSpacing.sm),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AppSpacing.sm,
+                        vertical: AppSpacing.xs,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withAlpha(32),
+                        borderRadius: AppRadius.mdAll,
+                        border: Border.all(color: Colors.amber.withAlpha(90)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.history_rounded,
+                            size: 16,
+                            color: Colors.amber.shade300,
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: AppSpacing.xs),
+                          Expanded(
+                            child: Text(
+                              state.errorMessage != null
+                                  ? 'Saved${state.updatedAt != null ? " (${_formatUpdated(state.updatedAt!)})" : ""}: ${state.errorMessage}'
+                                  : 'Showing saved insights${state.updatedAt != null ? " from ${_formatUpdated(state.updatedAt!)}" : ""}.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 11,
+                                color: Colors.amber.shade200,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: onRetry,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: const Text('Retry', style: TextStyle(fontSize: 11)),
+                          ),
+                        ],
+                      ),
                     ),
-                  );
-                }).toList(),
+                  ] else if (state.updatedAt != null) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+                      child: Text(
+                        'Updated ${_formatUpdated(state.updatedAt!)}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontSize: 10,
+                          color: theme.colorScheme.onSurface.withAlpha(128),
+                        ),
+                      ),
+                    ),
+                  ],
+                  ...insights.take(3).map((insight) {
+                    final color = insight.severity == InsightSeverity.warning
+                        ? Colors.amber.shade300
+                        : insight.severity == InsightSeverity.positive
+                            ? AppColors.accentGreen
+                            : Colors.deepPurpleAccent.shade100;
+                    final icon = insight.severity == InsightSeverity.warning
+                        ? Icons.warning_amber_rounded
+                        : insight.severity == InsightSeverity.positive
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.insights_rounded;
+
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(icon, size: 18, color: color),
+                          const SizedBox(width: AppSpacing.sm),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  insight.title,
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                Text(
+                                  insight.message,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurface
+                                        .withAlpha(179),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
               );
             },
             loading: () => Row(
@@ -941,21 +1010,10 @@ class _AiInsightsSection extends StatelessWidget {
                 ),
               ],
             ),
-            error: (err, _) => Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    err.toString(),
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withAlpha(153),
-                    ),
-                  ),
-                ),
-                TextButton(
-                  onPressed: onRetry,
-                  child: const Text('Retry'),
-                ),
-              ],
+            error: (err, _) => MlStatusErrorCard(
+              error: err,
+              defaultTitle: 'AI Insights Unavailable',
+              onRetry: onRetry,
             ),
           ),
         ],

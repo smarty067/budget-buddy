@@ -21,11 +21,11 @@ void main() async {
   // Pre-open all session and local storage boxes
   await SessionService.initialize();
 
+  // Initialize Supabase Auth & Database client BEFORE validating session
+  await SupabaseClientHelper.initialize();
+
   // Validate session against the 1-month inactivity threshold
   SessionService.validateAndUpdateSession();
-
-  // Initialize Supabase Auth & Database client
-  await SupabaseClientHelper.initialize();
 
   // Initialize Local Notifications
   await NotificationService.initialize();

@@ -101,6 +101,13 @@ class ForecastPrediction {
       raw: json,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'predicted_expenditure': predictedAmount,
+        if (trend != null) 'trend': trend,
+        if (confidence != null) 'confidence': confidence,
+        'predictions': forecastSeries,
+      };
 }
 
 class AnomalyPrediction {
@@ -168,6 +175,27 @@ class AiFinancialInsight {
     required this.badge,
     required this.severity,
   });
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'message': message,
+        'badge': badge,
+        'severity': severity.name,
+      };
+
+  factory AiFinancialInsight.fromJson(Map<String, dynamic> json) {
+    final sevName = (json['severity'] as String?) ?? 'info';
+    final sev = InsightSeverity.values.firstWhere(
+      (s) => s.name == sevName,
+      orElse: () => InsightSeverity.info,
+    );
+    return AiFinancialInsight(
+      title: (json['title'] as String?) ?? 'AI Insight',
+      message: (json['message'] as String?) ?? '',
+      badge: (json['badge'] as String?) ?? 'ML Analyzed',
+      severity: sev,
+    );
+  }
 }
 
 class HybridValidation {
@@ -205,6 +233,10 @@ class HybridAiResponse {
   final double? confidence;
   final List<String> warnings;
   final String modelVersion;
+  final String predictionSource;
+  final String explanationSource;
+  final String? llmModelUsed;
+  final int? renderElapsedMs;
 
   const HybridAiResponse({
     required this.success,
@@ -217,11 +249,16 @@ class HybridAiResponse {
     this.confidence,
     this.warnings = const [],
     this.modelVersion = 'current',
+    this.predictionSource = 'unknown',
+    this.explanationSource = 'unknown',
+    this.llmModelUsed,
+    this.renderElapsedMs,
   });
 
   factory HybridAiResponse.fromJson(Map<String, dynamic> json) {
     final pred = (json['prediction'] as Map<String, dynamic>?) ?? const {};
     final val = (json['validation'] as Map<String, dynamic>?) ?? const {};
+    final meta = (json['meta'] as Map<String, dynamic>?) ?? const {};
     final rawWarn = json['warnings'];
     final warnings =
         rawWarn is List ? rawWarn.whereType<String>().toList() : const <String>[];
@@ -239,6 +276,10 @@ class HybridAiResponse {
       confidence: conf,
       warnings: warnings,
       modelVersion: (json['model_version'] as String?) ?? 'current',
+      predictionSource: (meta['prediction_source'] as String?) ?? 'unknown',
+      explanationSource: (meta['explanation_source'] as String?) ?? 'unknown',
+      llmModelUsed: meta['llm_model_used'] as String?,
+      renderElapsedMs: (meta['render_elapsed_ms'] as num?)?.toInt(),
     );
   }
 }
